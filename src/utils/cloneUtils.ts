@@ -1,27 +1,29 @@
 import { Document } from 'mongoose';
 import { getConfig } from './commonUtils';
-import { isMongooseDocument } from './mongooseUtils';
+import { createDocument, DocumentConstructor, isMongooseDocument, markAsPopulatedDocument, PopulatedPath } from './mongooseUtils';
 
 type PopulateOptions = Record<string | symbol, unknown>;
-type PopulatedPath = { value: unknown; options?: PopulateOptions };
 
 type DocumentInternals = Document & {
-    $__: { selected?: Record<string, unknown>; populated?: Record<string, PopulatedPath>; strictMode?: unknown };
+    $__: { selected?: Record<string, unknown>; populated?: Record<string, { value: unknown; options?: PopulateOptions }>; wasPopulated?: PopulateOptions };
     $$populatedVirtuals?: Record<string, unknown>;
     $isSubdocument?: boolean;
     _doc: Record<string, unknown>;
-    populated(path: string, value?: unknown, options?: PopulateOptions): unknown;
 };
 
-type DocumentConstructor = new (obj: undefined, fields: unknown, options: Record<string, unknown>) => DocumentInternals;
 type BinaryLike = { _bsontype: 'Binary'; sub_type: number; value(): Uint8Array };
-type CopiedObjects = WeakMap<object, unknown>;
 
 /**
- * toObject() options that give the raw stored data: no user transforms, getters or virtuals, and populated documents
- * are kept. Maps are flattened because otherwise the Map would still point to the original values.
+ * State of one copy. `copies` maps every object copied so far to its copy, so an object that appears twice is copied
+ * once and stays shared in the copy. `toDocuments` is the direction: false while a value goes into the cache
+ * (documents become snapshots), true while it is read back (snapshots become documents).
  */
-export const RAW_SNAPSHOT_OPTIONS = {
+type CopyContext = { copies: WeakMap<object, unknown>; toDocuments: boolean };
+
+// toObject() options that give the raw stored data: no user transforms, getters or virtuals, fields outside the schema
+// included, and populated documents kept. Maps are flattened because otherwise the Map would still point to the
+// original values.
+const RAW_DATA_OPTIONS = {
     transform: false,
     virtuals: false,
     getters: false,
@@ -32,10 +34,12 @@ export const RAW_SNAPSHOT_OPTIONS = {
     flattenObjectIds: false,
     flattenUUIDs: false,
     useProjection: false,
+    schemaFieldsOnly: false,
 } as const;
 
-// Populate options that hold the populated documents themselves. The copy must not keep a reference to them.
-const POPULATED_DOCUMENT_REFERENCES = new Set(['_docs', '_childDocs']);
+// Populate options that hold documents: the populated ones, and for a populated virtual all parent documents of the
+// query. Mongoose doesn't use them once the populate is done, and a snapshot must not keep them.
+const DOCUMENT_REFERENCES = ['docs', '_docs', '_childDocs'];
 
 // Saved once at load time. This code runs for every object of every cached read, and inside a vm context (such as
 // Jest) each lookup of a global like `Object` or `Date` is slow.
@@ -48,10 +52,31 @@ const RegExpClass = RegExp;
 const MapClass = Map;
 const SetClass = Set;
 
+/**
+ * What the in-memory cache keeps instead of a document: its plain data, taken once with toObject(), and what the data
+ * alone doesn't tell: the class, the fields the query selected, the populated paths and the populated virtuals.
+ * Populated documents inside `data` are snapshots too. Every read builds new documents from it (see restoreDocument).
+ */
+class DocumentSnapshot {
+    data: Record<string, unknown> = {};
+    populated: PopulatedPath[] = [];
+    populatedVirtuals?: Record<string, unknown>;
+    // Set when the document was loaded by populate() (see markAsPopulatedDocument).
+    populatedMark?: PopulateOptions;
+
+    constructor(
+        readonly DocumentClass: DocumentConstructor,
+        readonly selected: Record<string, unknown> | undefined,
+        readonly isNew: boolean,
+    ) {}
+}
+
 // A plain object created in another vm context has that context's Object.prototype. We still treat it as plain.
 const isPlainObjectPrototype = (prototype: object | null): boolean => prototype === objectPrototype || prototype === null || getPrototypeOf(prototype) === null;
 
 const isPlainObject = (value: object): boolean => isPlainObjectPrototype(getPrototypeOf(value));
+
+const isPlainOptions = (value: unknown): value is PopulateOptions => value !== null && typeof value === 'object' && isPlainObject(value);
 
 const isBsonValue = (value: object): value is { _bsontype: string } => typeof (value as { _bsontype?: unknown })._bsontype === 'string';
 
@@ -77,73 +102,9 @@ const copyPopulateOptions = (options?: PopulateOptions): PopulateOptions | undef
 
     // Spread keeps symbol keys, which mongoose uses to remember the populated model.
     const copy = { ...options };
-    for (const key of POPULATED_DOCUMENT_REFERENCES) delete copy[key];
-    return copy;
-};
-
-/**
- * toObject() turns populated documents into plain objects. This puts a copy of each populated document back into
- * `raw`, so the new document gets real populated documents, like the original has.
- */
-const restorePopulatedDocuments = (source: unknown, raw: unknown, copies: CopiedObjects): unknown => {
-    if (source === null || typeof source !== 'object' || raw === null || typeof raw !== 'object') return raw;
-
-    if (isMongooseDocument(source)) {
-        const document = source as DocumentInternals;
-        if (!document.$isSubdocument) return cloneDocument(document, copies);
-        restorePopulatedDocumentsInObject(document._doc, raw as Record<string, unknown>, copies);
-    } else if (isArray(source)) {
-        const rawItems = raw as unknown[];
-        source.forEach((item, index) => {
-            rawItems[index] = restorePopulatedDocuments(item, rawItems[index], copies);
-        });
-    } else if (source instanceof MapClass) {
-        const rawEntries = raw as Record<string, unknown>;
-        for (const [key, value] of source) rawEntries[key] = restorePopulatedDocuments(value, rawEntries[key], copies);
-    } else if (isPlainObject(source)) {
-        restorePopulatedDocumentsInObject(source as Record<string, unknown>, raw as Record<string, unknown>, copies);
-    }
-
-    return raw;
-};
-
-const restorePopulatedDocumentsInObject = (source: Record<string, unknown>, raw: Record<string, unknown>, copies: CopiedObjects): void => {
-    for (const key of getOwnKeys(source)) {
-        if (key in raw) raw[key] = restorePopulatedDocuments(source[key], raw[key], copies);
-    }
-};
-
-/**
- * Copies a document the same way mongoose builds one from a query result: same class, same projection, and init()
- * instead of set(), so nothing is marked as modified and unselected fields don't get defaults. Then it restores
- * which paths are populated. The copy shares no data, populated documents, `$locals` or session with the original.
- */
-const cloneDocument = (source: DocumentInternals, copies: CopiedObjects): DocumentInternals => {
-    const known = copies.get(source);
-    if (known) return known as DocumentInternals;
-
-    const options: Record<string, unknown> = { skipId: true, isNew: false, willInit: true };
-    if (source.$__.strictMode != null) options.strict = source.$__.strictMode;
-
-    const DocumentClass = source.constructor as DocumentConstructor;
-    const copy = new DocumentClass(undefined, source.$__.selected, options);
-    copies.set(source, copy);
-
-    const raw = source.toObject(RAW_SNAPSHOT_OPTIONS) as Record<string, unknown>;
-    detachSharedLeaves(raw, copies);
-    const populatedPaths = Object.entries(source.$__.populated ?? {});
-    if (populatedPaths.length > 0) {
-        restorePopulatedDocumentsInObject(source._doc, raw, copies);
-        // This must happen before init(): init() only keeps lean-populated values as plain objects if it knows the path is populated.
-        for (const [path, { value, options: populateOptions }] of populatedPaths) {
-            copy.populated(path, detachCachedValue(value, copies), copyPopulateOptions(populateOptions));
-        }
-    }
-
-    copy.init(raw);
-    if (source.$$populatedVirtuals) copy.$$populatedVirtuals = detachCachedValue(source.$$populatedVirtuals, copies);
-    copy.isNew = source.isNew;
-
+    for (const key of DOCUMENT_REFERENCES) delete copy[key];
+    // For a populated virtual, the populate options sit one level down and hold documents too.
+    if (isPlainOptions(copy.options)) copy.options = copyPopulateOptions(copy.options);
     return copy;
 };
 
@@ -153,55 +114,146 @@ const setOwnValue = (target: Record<string, unknown>, key: string, value: unknow
     else target[key] = value;
 };
 
-const copyPlainObject = (value: Record<string, unknown>, prototype: object | null, copies: CopiedObjects): Record<string, unknown> => {
+const copyPlainObject = (value: Record<string, unknown>, prototype: object | null, context: CopyContext): Record<string, unknown> => {
     const copy: Record<string, unknown> = prototype === objectPrototype ? {} : Object.create(prototype);
-    copies.set(value, copy);
-    for (const key of getOwnKeys(value)) setOwnValue(copy, key, detachCachedValue(value[key], copies));
+    context.copies.set(value, copy);
+    for (const key of getOwnKeys(value)) setOwnValue(copy, key, copyValue(value[key], context));
     return copy;
 };
 
 /**
  * toObject() copies plain objects, arrays and Dates, but returns other values (such as a BSON Binary inside a Mixed
- * field) as they are. This replaces those values in `raw` with copies, so `raw` shares nothing with the original.
+ * field) as they are. This replaces those values in `data` with copies, so `data` shares nothing with the document.
  */
-const detachSharedLeaves = (raw: unknown, copies: CopiedObjects): void => {
-    if (raw === null || typeof raw !== 'object') return;
-    const container = raw as Record<string, unknown>;
+const detachSharedLeaves = (data: unknown, context: CopyContext): void => {
+    if (data === null || typeof data !== 'object') return;
+    const container = data as Record<string, unknown>;
     for (const key of getOwnKeys(container)) {
         const item = container[key];
         if (item === null || typeof item !== 'object' || item instanceof DateClass) continue;
-        if (isArray(item) || isPlainObject(item)) detachSharedLeaves(item, copies);
-        else setOwnValue(container, key, detachCachedValue(item, copies));
+        if (isArray(item) || isPlainObject(item)) detachSharedLeaves(item, context);
+        else setOwnValue(container, key, copyValue(item, context));
     }
 };
 
 /**
- * Makes a deep copy of a cached value, so that nothing in the copy can change the original. Documents keep their
- * projection and populated paths, plain data is copied, and values that can't change (like ObjectId) are reused.
+ * toObject() turns populated documents into plain data inside `data`. This walks the document next to `data` and
+ * replaces that plain data with snapshots of the populated documents, made from the same plain data, so that a read
+ * can build real populated documents again.
+ */
+const snapshotPopulatedDocuments = (source: unknown, data: unknown, context: CopyContext): unknown => {
+    if (source === null || typeof source !== 'object' || data === null || typeof data !== 'object') return data;
+
+    if (isMongooseDocument(source)) {
+        const document = source as DocumentInternals;
+        if (!document.$isSubdocument) return snapshotDocument(document, context, data as Record<string, unknown>);
+        snapshotPopulatedDocumentsInObject(document._doc, data as Record<string, unknown>, context);
+    } else if (isArray(source)) {
+        const items = data as unknown[];
+        source.forEach((item, index) => {
+            items[index] = snapshotPopulatedDocuments(item, items[index], context);
+        });
+    } else if (source instanceof MapClass) {
+        const entries = data as Record<string, unknown>;
+        for (const [key, value] of source) setOwnValue(entries, key, snapshotPopulatedDocuments(value, entries[key], context));
+    } else if (isPlainObject(source)) {
+        snapshotPopulatedDocumentsInObject(source as Record<string, unknown>, data as Record<string, unknown>, context);
+    }
+
+    return data;
+};
+
+const snapshotPopulatedDocumentsInObject = (source: Record<string, unknown>, data: Record<string, unknown>, context: CopyContext): void => {
+    for (const key of getOwnKeys(source)) {
+        if (key in data) setOwnValue(data, key, snapshotPopulatedDocuments(source[key], data[key], context));
+    }
+};
+
+/**
+ * Takes the snapshot of a document. A populated document gets the plain data its parent's toObject() already made of
+ * it as `data`, so it isn't converted a second time.
+ */
+const snapshotDocument = (source: DocumentInternals, context: CopyContext, data?: Record<string, unknown>): DocumentSnapshot => {
+    const known = context.copies.get(source);
+    if (known) return known as DocumentSnapshot;
+
+    const snapshot = new DocumentSnapshot(source.constructor as DocumentConstructor, source.$__.selected, source.isNew);
+    context.copies.set(source, snapshot);
+
+    if (!data) {
+        data = source.toObject(RAW_DATA_OPTIONS) as Record<string, unknown>;
+        detachSharedLeaves(data, context);
+    }
+    const populated = Object.entries(source.$__.populated ?? {});
+    if (populated.length > 0) {
+        snapshotPopulatedDocumentsInObject(source._doc, data, context);
+        snapshot.populated = populated.map(([path, { value, options }]) => ({ path, value: copyValue(value, context), options: copyPopulateOptions(options) }));
+    }
+    snapshot.data = data;
+    if (source.$$populatedVirtuals) snapshot.populatedVirtuals = copyValue(source.$$populatedVirtuals, context);
+    if (source.$__.wasPopulated) snapshot.populatedMark = { ...source.$__.wasPopulated };
+
+    return snapshot;
+};
+
+/**
+ * Builds a new document from a snapshot, the same way the Redis strategy builds one from cached JSON (createDocument),
+ * and then restores the populated virtuals.
+ */
+const restoreDocument = (snapshot: DocumentSnapshot, context: CopyContext): Document => {
+    // Copying the data also builds the populated documents inside it from their snapshots.
+    const data = copyPlainObject(snapshot.data, objectPrototype, context);
+    const populated = snapshot.populated.map(({ path, value, options }) => ({ path, value: copyValue(value, context), options: copyPopulateOptions(options) }));
+    const document = createDocument(snapshot.DocumentClass, data, snapshot.selected, populated) as DocumentInternals;
+    // Registered before the populated virtuals are copied, in case one of them points back to this document.
+    context.copies.set(snapshot, document);
+    if (snapshot.populatedVirtuals) document.$$populatedVirtuals = copyValue(snapshot.populatedVirtuals, context);
+    if (snapshot.populatedMark) markAsPopulatedDocument(document, { ...snapshot.populatedMark });
+    document.isNew = snapshot.isNew;
+
+    return document;
+};
+
+const copyDocument = (document: DocumentInternals, context: CopyContext): unknown => {
+    // Subdocuments are never cached on their own. If one shows up anyway, keep a plain copy of it.
+    if (document.$isSubdocument) {
+        const data = document.toObject(RAW_DATA_OPTIONS);
+        detachSharedLeaves(data, context);
+        return data;
+    }
+    if (!context.toDocuments) return snapshotDocument(document, context);
+
+    // A document read back from the cache. Only possible if it was stored while shareCachedInstances was on.
+    const copy = restoreDocument(snapshotDocument(document, { copies: new WeakMap(), toDocuments: false }), context);
+    context.copies.set(document, copy);
+    return copy;
+};
+
+/**
+ * Deep copy of a value going into the cache or coming out of it. Plain data is copied, and values that can't change
+ * (like ObjectId) are reused. Going in, documents become snapshots; coming out, snapshots become new documents.
  * Objects of unknown classes are returned unchanged.
  */
-export const detachCachedValue = <T>(value: T, copies: CopiedObjects = new WeakMap()): T => {
+const copyValue = <T>(value: T, context: CopyContext): T => {
     if (value === null || typeof value !== 'object') return value;
 
-    const known = copies.get(value);
+    const known = context.copies.get(value);
     if (known !== undefined) return known as T;
 
     // Plain objects and arrays first: cached results are mostly made of them.
     const prototype = getPrototypeOf(value);
-    if (prototype === objectPrototype || prototype === null) return copyPlainObject(value as Record<string, unknown>, prototype, copies) as T;
+    if (prototype === objectPrototype || prototype === null) return copyPlainObject(value as Record<string, unknown>, prototype, context) as T;
 
     if (isArray(value)) {
         const copy: unknown[] = [];
-        copies.set(value, copy);
-        for (const item of value) copy.push(detachCachedValue(item, copies));
+        context.copies.set(value, copy);
+        for (const item of value) copy.push(copyValue(item, context));
         return copy as T;
     }
 
-    if (isMongooseDocument(value)) {
-        const document = value as unknown as DocumentInternals;
-        // Subdocuments are never cached on their own. If one shows up anyway, return a plain copy.
-        return (document.$isSubdocument ? document.toObject(RAW_SNAPSHOT_OPTIONS) : cloneDocument(document, copies)) as T;
-    }
+    // Snapshots never change once taken, so storing one again can reuse it.
+    if (value instanceof DocumentSnapshot) return (context.toDocuments ? restoreDocument(value, context) : value) as T;
+    if (isMongooseDocument(value)) return copyDocument(value as unknown as DocumentInternals, context) as T;
 
     if (isBsonValue(value)) return copyBsonValue(value) as T;
     if (value instanceof DateClass) return new DateClass(value.getTime()) as T;
@@ -210,25 +262,44 @@ export const detachCachedValue = <T>(value: T, copies: CopiedObjects = new WeakM
 
     if (value instanceof MapClass) {
         const copy = new MapClass();
-        copies.set(value, copy);
-        for (const [key, item] of value) copy.set(key, detachCachedValue(item, copies));
+        context.copies.set(value, copy);
+        for (const [key, item] of value) copy.set(key, copyValue(item, context));
         return copy as T;
     }
 
     if (value instanceof SetClass) {
         const copy = new SetClass();
-        copies.set(value, copy);
-        for (const item of value) copy.add(detachCachedValue(item, copies));
+        context.copies.set(value, copy);
+        for (const item of value) copy.add(copyValue(item, context));
         return copy as T;
     }
 
-    if (isPlainObjectPrototype(prototype)) return copyPlainObject(value as Record<string, unknown>, prototype, copies) as T;
+    if (isPlainObjectPrototype(prototype)) return copyPlainObject(value as Record<string, unknown>, prototype, context) as T;
 
     return value;
 };
 
+/** What snapshotCachedValue() returns while copying is on, so that every read knows it has to restore the value. */
+class CachedValueSnapshot {
+    constructor(readonly value: unknown) {}
+}
+
 /** True when `shareCachedInstances` is on, so cached reads return the same object instead of a copy. */
 export const shouldShareCachedInstances = (): boolean => getConfig()?.shareCachedInstances === true;
 
-/** Returns a copy of the value for storing in or reading from the in-memory cache, unless copying is turned off. */
-export const isolateCachedValue = <T>(value: T): T => (shouldShareCachedInstances() ? value : detachCachedValue(value));
+/**
+ * Prepares a value for the in-memory cache, or for the callers waiting on the same cache miss: a deep copy in which
+ * every document is replaced by a snapshot of it, wrapped so that restoreCachedValue() knows to rebuild it. Returns
+ * the value itself when shareCachedInstances is on.
+ */
+export const snapshotCachedValue = (value: unknown): unknown => (shouldShareCachedInstances() ? value : new CachedValueSnapshot(copyValue(value, { copies: new WeakMap(), toDocuments: false })));
+
+/**
+ * Gives one reader its own copy of a value prepared by snapshotCachedValue(): the data is copied and every snapshot
+ * becomes a new document. A value stored while shareCachedInstances was on is returned as it is, unless the option
+ * has been turned off since (and a snapshot is restored even if it has been turned on since).
+ */
+export const restoreCachedValue = <T>(stored: unknown): T => {
+    if (stored instanceof CachedValueSnapshot) return copyValue(stored.value, { copies: new WeakMap(), toDocuments: true }) as T;
+    return (shouldShareCachedInstances() ? stored : copyValue(stored, { copies: new WeakMap(), toDocuments: true })) as T;
+};

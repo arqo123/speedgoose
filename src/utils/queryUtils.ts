@@ -4,12 +4,6 @@ import { generateCacheKeyFromPipeline, generateCacheKeyFromQuery, hashCacheKey }
 import { getCacheStrategyInstance, getConfig } from './commonUtils';
 import { getDebugger } from './debugUtils';
 
-export const stringifyQueryParam = (queryParam: Record<string, unknown>): string =>
-    Object.entries(queryParam)
-        .map(([field, value]) => `${field}:${value}`)
-        .sort()
-        .toString();
-
 export const stringifyPopulatedPaths = (populatedPaths: string[]): string => populatedPaths.sort().toString();
 
 const getMultitenantValueFromQuery = <T>(query: Query<T, T>, multitenantKey: string): string | undefined => {

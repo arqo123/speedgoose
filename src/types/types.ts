@@ -75,9 +75,9 @@ export type SpeedGooseConfig = {
     /**
      * By default every cached read returns its own copy, so changing a result in your code never affects other reads.
      * Set to true to skip the copying and return the same object to every caller. This is faster, but only safe if
-     * your code never modifies results of cacheQuery/cachePipeline/cachePopulate. Mainly affects the in-memory strategy:
-     * Redis results are parsed fresh on every hit, so there it only affects callers that wait for the same query on a
-     * cache miss. Default: false.
+     * your code never modifies results of cacheQuery/cachePipeline/cachePopulate. Only the in-memory strategy gets faster.
+     * With Redis, every cache hit of a non-lean query builds new documents from the cached JSON whatever this option says;
+     * there it only affects callers that wait for the same query on a cache miss. Default: false.
      */
     shareCachedInstances?: boolean;
 };

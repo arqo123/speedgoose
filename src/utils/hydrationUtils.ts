@@ -1,7 +1,7 @@
 import mpath from 'mpath';
 import { Model, Query, Schema, SchemaType } from 'mongoose';
 import { CachedDocument, SpeedGooseCacheOperationContext, SpeedGoosePopulateOptions } from '../types/types';
-import { getMongooseModelByName, isMongooseDocument, markPathPopulated } from './mongooseUtils';
+import { createDocument, DocumentConstructor, getMongooseModelByName, isMongooseDocument, markAsPopulatedDocument, PopulatedPath } from './mongooseUtils';
 import { ensurePopulatePathsInProjection } from './queryUtils';
 
 type Projection = Record<string, unknown>;
@@ -14,7 +14,6 @@ type PopulateOption = { path?: string; select?: unknown; populate?: unknown };
 type PopulateTree = Map<string, { select?: unknown; children: PopulateTree }>;
 type PlainRecord = Record<string, unknown>;
 type RefPath = { path: string; schemaType: SchemaType };
-type DocumentConstructor = new (obj: undefined, fields: Projection | undefined, options: Record<string, unknown>) => CachedDocument<unknown>;
 type QueryInternals = Query<unknown, unknown> & {
     model: Model<unknown>;
     _applyPaths?: () => void;
@@ -30,16 +29,6 @@ const callSafely = (fn: () => unknown): unknown => {
     } catch {
         return undefined;
     }
-};
-
-export const getReferenceModelNameFromSchema = (schema: SchemaType): string => {
-    if (schema?.options?.ref) {
-        return schema.options.ref as string;
-    }
-    if (Array.isArray(schema?.options?.type) && schema.options.type.length) {
-        return schema?.options?.type[0].ref;
-    }
-    return (schema as { embeddedSchemaType?: SchemaType })?.embeddedSchemaType?.options?.ref as string;
 };
 
 // The `ref` / `refPath` options of a path, for single refs and for arrays of refs.
@@ -105,7 +94,11 @@ const getRefModelNames = (schemaType: SchemaType, path: string, record: PlainRec
     return callRef(ownerPath ? mpath.get(ownerPath, record) : record);
 };
 
-/** The model mongoose would use for `record`: the discriminator named in its discriminator key, or the model itself. */
+/**
+ * The model mongoose would use for `record`: the discriminator named in its discriminator key, or the model itself.
+ * Model.hydrate() makes the same choice internally, but the rebuild needs the class before it builds anything: the
+ * discriminator's schema tells which paths hold refs, and the projection is computed for it.
+ */
 const resolveDiscriminatorModel = (model: Model<unknown>, record: PlainRecord): Model<unknown> => {
     const mapping = (model.schema as { discriminatorMapping?: { key?: string; isRoot?: boolean } }).discriminatorMapping;
     const value = mapping?.isRoot && mapping.key ? record[mapping.key] : undefined;
@@ -125,14 +118,13 @@ const containsPopulatedRecord = (value: unknown): boolean => (Array.isArray(valu
 const getPopulatedIds = (value: unknown): unknown => (Array.isArray(value) ? value.map(getPopulatedIds) : isMongooseDocument(value) ? value._id : value);
 
 /**
- * Builds a document from a cached plain record the way mongoose builds one from a query result: the right
- * (discriminator) class, init instead of set, and the projection of the query, so unselected paths get no
- * defaults and a later save() writes only real changes. Populated children, at any depth, are built first and
- * registered as populated. Note: it changes `record` in place, which is fine because the record was just read from the cache.
+ * Builds a document from a cached plain record (see createDocument) with the right (discriminator) class and the
+ * projection of the query. Populated children, at any depth, are built first and registered as populated.
+ * Note: it changes `record` in place, which is fine because the record was just read from the cache.
  */
 const buildDocument = (model: Model<unknown>, record: PlainRecord, projection: Projection | undefined, childProjectionFor: ChildProjectionFor): CachedDocument<unknown> => {
     const DocumentModel = resolveDiscriminatorModel(model, record);
-    const populatedPaths: { path: string; ids: unknown }[] = [];
+    const populatedPaths: PopulatedPath[] = [];
 
     for (const { path, schemaType } of getRefPaths(DocumentModel.schema)) {
         const value = mpath.get(path, record);
@@ -151,18 +143,16 @@ const buildDocument = (model: Model<unknown>, record: PlainRecord, projection: P
                 return item._id;
             }
             const { projection: childProjection, nested } = childProjectionFor(path, refModel);
-            return buildDocument(refModel, item, childProjection, nested);
+            const child = buildDocument(refModel, item, childProjection, nested);
+            markAsPopulatedDocument(child);
+            return child;
         };
         const children = buildChildren(value, getRefModelNames(schemaType, path, record));
         mpath.set(path, children, record);
-        if (allResolved) populatedPaths.push({ path, ids: getPopulatedIds(children) });
+        if (allResolved) populatedPaths.push({ path, value: getPopulatedIds(children) });
     }
 
-    const document = new (DocumentModel as unknown as DocumentConstructor)(undefined, projection, { skipId: true, isNew: false, willInit: true });
-    document.init(record);
-    for (const { path, ids } of populatedPaths) markPathPopulated(document, path, ids);
-
-    return document;
+    return createDocument(DocumentModel as unknown as DocumentConstructor, record, projection, populatedPaths) as unknown as CachedDocument<unknown>;
 };
 
 /**

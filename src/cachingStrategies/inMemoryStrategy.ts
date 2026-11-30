@@ -3,7 +3,7 @@ import Container from 'typedi';
 import { staticImplements } from '../types/decorators';
 import { CachedResult, CacheNamespaces, GlobalDiContainerRegistryNames } from '../types/types';
 import { createInMemoryCacheClientWithNamespace, getMaxSetCardinality, getSetsTtlFor } from '../utils/cacheClientUtils';
-import { isolateCachedValue } from '../utils/cloneUtils';
+import { restoreCachedValue, snapshotCachedValue } from '../utils/cloneUtils';
 import { extendStoredTtl, getExtendedTtlMs } from '../utils/expiringMap';
 import { CommonCacheStrategyAbstract, CommonCacheStrategyStaticMethods, extractRecordIdFromDocKey } from './commonCacheStrategyAbstract';
 
@@ -12,9 +12,10 @@ const EXPIRED_MEMBERS_SAMPLE_SIZE = 4;
 
 @staticImplements<CommonCacheStrategyStaticMethods>()
 export class InMemoryStrategy extends CommonCacheStrategyAbstract {
-    private resultsCacheClient: Keyv<CachedResult<unknown>>;
+    // The two value clients keep what snapshotCachedValue() returns, so read them back through restoreCachedValue().
+    private resultsCacheClient: Keyv<unknown>;
     private recordResultsSetsClient: Keyv<Set<string>>;
-    private documentsCacheClient: Keyv<CachedResult<unknown>>;
+    private documentsCacheClient: Keyv<unknown>;
     private relationsCacheClient: Keyv<Set<string>>;
     private keyLocks = new Map<string, Promise<void>>();
 
@@ -46,7 +47,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
         const keyWithNamespace = `${namespace}:${key}`;
         const result = await this.resultsCacheClient.get(keyWithNamespace);
 
-        return result == null ? null : (isolateCachedValue(result) as CachedResult);
+        return result == null ? null : restoreCachedValue<CachedResult>(result);
     }
 
     public async isValueCached(namespace: string, key: string): Promise<boolean> {
@@ -59,7 +60,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
     public async addValueToCache<T>(namespace: string, key: string, value: CachedResult<T>, ttl?: number): Promise<void> {
         const keyWithNamespace = `${namespace}:${key}`;
 
-        await this.resultsCacheClient.set(keyWithNamespace, isolateCachedValue(value), ttl * 1000);
+        await this.resultsCacheClient.set(keyWithNamespace, snapshotCachedValue(value), ttl * 1000);
     }
 
     public async addValueToCacheSet<T extends string | number>(namespace: string, value: T, setsTtl?: number, maxSetCardinality?: number): Promise<void> {
@@ -70,7 +71,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
      * Same rules as the Redis script: members whose value (`valueKey(member)` in `valuesClient`) has expired
      * are dropped, a full set evicts its oldest members together with their values, and the set TTL is only extended.
      */
-    private async addToTrackingSet(namespace: string, value: string, valuesClient: Keyv<CachedResult<unknown>>, valueKey: (member: string) => string, setsTtl?: number, maxSetCardinality?: number): Promise<void> {
+    private async addToTrackingSet(namespace: string, value: string, valuesClient: Keyv<unknown>, valueKey: (member: string) => string, setsTtl?: number, maxSetCardinality?: number): Promise<void> {
         await this.withKeyLock(`cacheSet:${namespace}`, async () => {
             const members = (await this.recordResultsSetsClient.get(namespace)) ?? new Set<string>();
 
@@ -118,7 +119,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
         return setMembers ? Array.from(setMembers) : [];
     }
 
-    /* The in-memory cache keeps ready-made documents and returns a copy on every read, so nothing needs hydrating. */
+    /* The in-memory cache keeps snapshots of documents and builds new documents from them on every read (see cloneUtils), so nothing needs hydrating. */
     public isHydrationEnabled(): boolean {
         return false;
     }
@@ -153,7 +154,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
         const promises = keys.map(async key => {
             const value = await this.documentsCacheClient.get(key);
             if (value) {
-                resultsMap.set(key, isolateCachedValue(value) as CachedResult<T>);
+                resultsMap.set(key, restoreCachedValue<CachedResult<T>>(value));
             }
         });
         await Promise.all(promises);
@@ -165,7 +166,7 @@ export class InMemoryStrategy extends CommonCacheStrategyAbstract {
 
         await Promise.all(
             Array.from(documents.entries()).map(async ([key, value]) => {
-                await this.documentsCacheClient.set(key, isolateCachedValue(value), ttl * 1000);
+                await this.documentsCacheClient.set(key, snapshotCachedValue(value), ttl * 1000);
                 // Track document cache key by recordId for efficient invalidation
                 const recordId = extractRecordIdFromDocKey(key);
                 if (recordId) {

@@ -1,8 +1,6 @@
-
-
 import { SpeedGooseCacheOperationContext } from '../../src/types/types';
 import * as commonUtils from '../../src/utils/commonUtils';
-import { isCountQuery, isDistinctQuery, isLeanQuery, prepareAggregateOperationParams, prepareQueryOperationContext, shouldHydrateResult, stringifyPopulatedPaths, stringifyQueryParam } from '../../src/utils/queryUtils';
+import { isCountQuery, isDistinctQuery, isLeanQuery, prepareAggregateOperationParams, prepareQueryOperationContext, shouldHydrateResult, stringifyPopulatedPaths } from '../../src/utils/queryUtils';
 import { generateAggregateParamsOperationTestData } from '../assets/utils/prepareAggregateOperationContextAssets';
 import { generateQueryParamsOperationTestData } from '../assets/utils/prepareQueryOperationContextAssets';
 import { generateTestDistinctQuery, generateTestFindOneQuery, generateTestFindQuery, getMongooseTestModel } from '../testUtils';
@@ -99,24 +97,6 @@ describe(`isCountQuery`, () => {
     });
 });
 
-describe(`stringifyQueryParam`, () => {
-    test(`should return stringified array of sorted projection key:values when using select method on query`, async () => {
-        const query = getMongooseTestModel().find({ someField: 'someValue' }).select({ fieldA: 1, fieldB: -1, aFieldThatShouldBeFirst: 1 });
-
-        const projectionFromQuery = query.projection() as Record<string, number>;
-
-        expect(stringifyQueryParam(projectionFromQuery)).toEqual('aFieldThatShouldBeFirst:1,fieldA:1,fieldB:-1');
-    });
-
-    test(`should return stringified array of sorted projection key:values when using projection as param in find`, async () => {
-        const query = getMongooseTestModel().find({ someField: 'someValue' }, 'fieldA fieldB aFieldThatShouldBeFirst');
-
-        const projectionFromQuery = query.projection() as Record<string, number>;
-
-        expect(stringifyQueryParam(projectionFromQuery)).toEqual('aFieldThatShouldBeFirst:1,fieldA:1,fieldB:1');
-    });
-});
-
 describe(`stringifyPopulatedPaths`, () => {
     test(`should return stringified array of sorted paths to populate`, async () => {
         const query = getMongooseTestModel().find({ someField: 'someValue' }).populate('somePath').populate('someNextPath').populate('anotherPathThatShouldBeFirst');
@@ -157,13 +137,13 @@ describe(`shouldHydrateResult`, () => {
 
         expect(shouldHydrateResult(generateTestFindQuery({}).countDocuments())).toBeFalsy();
         expect(shouldHydrateResult(generateTestFindQuery({}).lean())).toBeFalsy();
-        expect(shouldHydrateResult(generateTestDistinctQuery("fieldName"))).toBeFalsy();
+        expect(shouldHydrateResult(generateTestDistinctQuery('fieldName'))).toBeFalsy();
     });
 });
 
 describe(`isDistinctQuery`, () => {
     test(`should return true if query was called with distinct method`, () => {
-        expect(isDistinctQuery(generateTestDistinctQuery("fieldName"))).toBeTruthy();
+        expect(isDistinctQuery(generateTestDistinctQuery('fieldName'))).toBeTruthy();
     });
 
     test(`should return false if query was called without distinct method`, () => {

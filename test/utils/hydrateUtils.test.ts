@@ -1,16 +1,11 @@
 import mongoose, { Document, isObjectIdOrHexString, Schema, Types } from 'mongoose';
 import { CachedDocument, CachedLeanDocument } from '../../src/types/types';
-import { getReferenceModelNameFromSchema, hydrateResults } from '../../src/utils/hydrationUtils';
+import { hydrateResults } from '../../src/utils/hydrationUtils';
 import { isResultWithId } from '../../src/utils/mongooseUtils';
 import { prepareHydrateResultsTestCases } from '../assets/utils/hydrateResults';
+import { setupTestDB } from '../testUtils';
 import { MongooseTestDocument, TestModel } from '../types';
 
-describe(`getReferenceModelNameFromSchema`, () => {
-    test(`should handle empty type array`, () => {
-        const testSchema = new Schema({ emptyTypeArray: [] });
-        expect(getReferenceModelNameFromSchema(testSchema.path('emptyTypeArray'))).toEqual(undefined);
-    });
-});
 describe(`hydrateResults`, () => {
     const checkDocumentConsistency = (result: MongooseTestDocument, sourceRecord: CachedLeanDocument<TestModel>): void => {
         //checking if the source record is just an id
@@ -121,14 +116,34 @@ describe(`hydrateResults rebuilding cached payloads`, () => {
         expect(selected._id).toBeDefined();
         expect(selected.isSelected('score')).toBe(false);
         expect(selected.score).toBeUndefined();
-        selected.title = 'Changed';
-        expect(selected.$getChanges()).toEqual({ $set: { title: 'Changed' } });
+        expect(selected.isModified()).toBe(false);
 
         const unselected = (await hydrateResults(HydrateParentModel.findOne(), {}, asPayload({ _id: new Types.ObjectId(), title: 'T', score: 5, tags: ['a'], members: [] }))) as any;
         expect(unselected.isSelected('secret')).toBe(false);
         unselected.title = 'Changed';
         await expect(unselected.validate()).resolves.toBeUndefined();
-        expect(unselected.$getChanges()).toEqual({ $set: { title: 'Changed' } });
+    });
+
+    describe(`saving a rebuilt document`, () => {
+        beforeAll(async () => {
+            await setupTestDB();
+        });
+
+        test(`writes only the changed field, with and without a projection`, async () => {
+            const stored = { _id: new Types.ObjectId(), title: 'T', score: 5, secret: 'kept', tags: ['a'], members: [] };
+            await HydrateParentModel.collection.insertOne({ ...stored });
+
+            const selected = (await hydrateResults(HydrateParentModel.findOne().select('title'), {}, asPayload({ _id: stored._id, title: 'T' }))) as any;
+            selected.title = 'Selected';
+            await selected.save();
+            expect(await HydrateParentModel.collection.findOne({ _id: stored._id })).toEqual({ ...stored, title: 'Selected' });
+
+            // The payload of a query without select(): everything but the select: false field.
+            const unselected = (await hydrateResults(HydrateParentModel.findOne(), {}, asPayload({ ...stored, secret: undefined, title: 'Selected' }))) as any;
+            unselected.title = 'Unselected';
+            await unselected.save();
+            expect(await HydrateParentModel.collection.findOne({ _id: stored._id })).toEqual({ ...stored, title: 'Unselected' });
+        });
     });
 
     test(`builds an instance of the discriminator named by the discriminator key`, async () => {

@@ -17,7 +17,7 @@
 This project is a next-level mongoose caching library that is fully written in typescript.
 It's caching on two levels. Shared - with Redis. And local inside memory. Supports all mongoose operations like find,findOne, count, aggregate... and others. Also supports lean queries. Why it is different?
 
--   It caches results in Redis or purely in memory. Every cached read returns its own copy, just like a database read, so changing a result in your code never affects what other reads get. If you never modify cached results, you can turn the copying off with `shareCachedInstances`.
+-   It caches results in Redis or purely in memory. Every cached read returns its own copy, just like a database read, so changing a result in your code never affects what other reads get. If you never modify cached results, you can turn the copying off for the in-memory strategy with `shareCachedInstances`.
 -   It has an auto-clearing ability based on mongoose events. So if the query was cached for some records, and in the meantime, those records change, all cached-related results will be cleared.
 -   Cached results come back as Mongoose documents, populated documents included.
 -   Supports custom eventing. For example, if you want to remove given results from cache, but removal logic is not based on removing documents from DB but rather field based (like deleted: true), then you can apply a `wasRecordDeleted` callback as an option for the plugin.
@@ -39,12 +39,12 @@ Speedgoose delivers **massive speedups** on cached reads. Benchmarks below were 
 
 | Operation | Uncached | Cached | Speedup |
 |-----------|----------|--------|---------|
-| `findOne` | ~0.8 ms  | ~0.10 ms | **~8x** |
-| `find` (20 results) | ~0.75 ms | ~0.23 ms | **~3x** |
-| `aggregate` ($group, 500 rows) | ~4.1 ms | ~0.47 ms | **~9x** |
-| `populate` (10 docs) | ~2.7 ms | ~1.3 ms | **~2x** |
+| `findOne` | ~0.8 ms  | ~0.11 ms | **~7x** |
+| `find` (20 results) | ~0.83 ms | ~0.19 ms | **~4x** |
+| `aggregate` ($group, 500 rows) | ~3.8 ms | ~0.43 ms | **~9x** |
+| `populate` (10 docs) | ~2.9 ms | ~0.76 ms | **~4x** |
 
-> A cached read returns a fresh copy of the result, and most of the cached time above is Mongoose building those documents. The benchmark runs inside Jest, which makes this part slower than in a normal Node process. `.lean()` queries are the fastest because they only copy plain objects. If your code never modifies cached results, `shareCachedInstances: true` skips the copying. Results may vary depending on hardware, dataset size, and query complexity. With Redis or DragonflyDB as the shared cache, latencies will be slightly higher than in-memory but still significantly faster than hitting MongoDB directly.
+> A cached read returns a fresh copy of the result, and most of the cached time above is Mongoose building those documents. The benchmark runs inside Jest, which makes this part slower than in a normal Node process. `.lean()` queries are the fastest because they only copy plain objects. If your code never modifies cached results, `shareCachedInstances: true` skips the copying (in-memory strategy only). Results may vary depending on hardware, dataset size, and query complexity. With Redis or DragonflyDB as the shared cache, latencies will be slightly higher than in-memory but still significantly faster than hitting MongoDB directly.
 
 Run the benchmarks yourself:
 
@@ -173,9 +173,11 @@ again.name; // the stored name, not 'Not saved'
 
 If your code never modifies cached results, you can set `shareCachedInstances: true` to skip the copying. Every caller then gets the same object, so a change made by one caller shows up in all later reads.
 
+`shareCachedInstances` only speeds up the in-memory strategy. With Redis there is no way to skip this: every cache hit of a non-lean query builds new Mongoose documents from the cached JSON. (Earlier versions kept the documents built on the first hit and handed them out again.) Building them adds roughly 5 to 10 µs per document to every hit, on top of the Redis round trip; for a `find()` of 20 documents that's about 0.2 ms (measured in plain Node, outside Jest). On a hot path that only reads the data, use `.lean()`, which skips building documents.
+
 > Notes:
 > - A copy doesn't carry over `$locals` or the session of the request that filled the cache.
-> - Document `init` hooks run on every cached read, the same as on a database read.
+> - Every cached read builds its documents with `init()`, so document `init` hooks run on every cached read. They run on data that has already been through them once, so a hook that changes the data (one that decrypts a field, for example) has to give the same result when it runs on its own output. With the in-memory strategy, `shareCachedInstances: true` avoids this.
 > - With Redis, populated virtuals aren't stored in the cache, so they are missing on a cache hit.
 
 <p align="right">(<a href="#top">back to top</a>)</p>
@@ -292,7 +294,7 @@ applySpeedGooseCacheLayer(mongoose, {
     enabled?: boolean,
     /** If true, clears model-level cache also on update events. Useful for aggregates that don't include record _id (e.g. $group with _id: null). Default: false */
     clearModelCacheOnUpdate?: boolean,
-    /** Set to true to skip copying: every cached read then returns the same object. Faster, but only safe if your code never modifies cached results. Mainly affects the in-memory strategy; with Redis it only affects callers that wait for the same query on a cache miss. Default: false */
+    /** Set to true to skip copying: every cached read then returns the same object. Faster, but only safe if your code never modifies cached results. In-memory strategy only: with Redis, every cache hit of a non-lean query builds new documents from the cached JSON whatever this option says (it only affects callers that wait for the same query on a cache miss). Default: false */
     shareCachedInstances?: boolean
     }
 ```

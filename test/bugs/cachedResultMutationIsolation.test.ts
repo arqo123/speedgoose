@@ -90,6 +90,11 @@ AnimalSchema.plugin(SpeedGooseCacheAutoCleaner);
 const AnimalModel = (mongoose.models.MutationIsolationAnimal as mongoose.Model<any>) || mongoose.model('MutationIsolationAnimal', AnimalSchema);
 const DogModel = (AnimalModel.discriminators?.MutationIsolationDog as mongoose.Model<any>) || AnimalModel.discriminator('MutationIsolationDog', new Schema({ bark: String }));
 
+// Ids without a `ref` in the schema, populated with an explicit model: populate({ path, model }).
+const NoRefSchema = new Schema({ title: String, owner: Schema.Types.ObjectId, helpers: [Schema.Types.ObjectId] });
+NoRefSchema.plugin(SpeedGooseCacheAutoCleaner);
+const NoRefModel = (mongoose.models.MutationIsolationNoRef as mongoose.Model<any>) || mongoose.model('MutationIsolationNoRef', NoRefSchema);
+
 const STRATEGIES: [string, () => SpeedGooseConfig][] = [
     ['IN_MEMORY', () => ({ sharedCacheStrategy: SharedCacheStrategies.IN_MEMORY })],
     ['REDIS', () => ({ redisUri: 'redis://localhost:6379', sharedCacheStrategy: SharedCacheStrategies.REDIS })],
@@ -130,6 +135,7 @@ const resetData = async (): Promise<void> => {
         TeamModel.deleteMany({}),
         MemberOwnerModel.deleteMany({}),
         ProjectModel.deleteMany({}),
+        NoRefModel.deleteMany({}),
     ]);
 };
 
@@ -387,6 +393,86 @@ describe('BUG: cached results are shared with (and mutated by) callers', () => {
             hit.depopulate('members.user');
             expect(hit.members[0].user).toBeInstanceOf(mongoose.Types.ObjectId);
             expect(String(hit.members[0].user)).toBe(String(owner._id));
+        });
+
+        it.each([
+            ['populate', (id: unknown): Promise<any> => UserModel.findById(id).populate('parents').cacheQuery()],
+            ['cachePopulate', (id: unknown): Promise<any> => UserModel.findById(id).cachePopulate({ path: 'parents' }).cacheQuery()],
+        ])('writes ids when a populated array (%s) is changed and saved, on a cache miss and on a hit', async (_label, read) => {
+            const createChild = async () => {
+                const [first, second] = await UserModel.create([{ name: 'First' }, { name: 'Second' }]);
+                const child = await UserModel.create({ name: 'Child', parents: [first._id, second._id] });
+                return { first, second, child };
+            };
+            // sort() makes save() write the whole array, populated documents turned back into ids.
+            const sortAndSave = async (result: any) => {
+                expect(result.parents.map((parent: any) => parent.name)).toEqual(['First', 'Second']);
+                result.parents.sort((a: any, b: any) => b.name.localeCompare(a.name));
+                await result.save();
+            };
+
+            const onMiss = await createChild();
+            await sortAndSave(await read(onMiss.child._id));
+            expect((await readRawUser(onMiss.child._id))?.parents).toEqual([onMiss.second._id, onMiss.first._id]);
+
+            const onHit = await createChild();
+            await read(onHit.child._id);
+            await sortAndSave(await read(onHit.child._id));
+            expect((await readRawUser(onHit.child._id))?.parents).toEqual([onHit.second._id, onHit.first._id]);
+        });
+
+        it('lets you push a document onto an array that cachePopulate filled', async () => {
+            const [first, second, third] = await UserModel.create([{ name: 'First' }, { name: 'Second' }, { name: 'Third' }]);
+            const child = await UserModel.create({ name: 'Child', parents: [first._id, second._id] });
+            const read = () => UserModel.findById(child._id).cachePopulate({ path: 'parents' }).cacheQuery();
+
+            const miss = await read();
+            miss.parents.push(third);
+            expect(miss.parents.map((parent: any) => parent.name)).toEqual(['First', 'Second', 'Third']);
+
+            // A Redis hit is rebuilt from JSON, which doesn't say which model was populated.
+            if (strategy === 'IN_MEMORY') {
+                const hit = await read();
+                hit.parents.push(third);
+                expect(hit.parents.map((parent: any) => parent.name)).toEqual(['First', 'Second', 'Third']);
+            }
+        });
+
+        const createNoRefDoc = async () => {
+            const [owner, helper] = await UserModel.create([{ name: 'Owner' }, { name: 'Helper' }]);
+            const doc = await NoRefModel.create({ title: 'T', owner: owner._id, helpers: [helper._id] });
+            return { owner, helper, doc };
+        };
+        const readNoRefDoc = (id: unknown): Promise<any> =>
+            NoRefModel.findById(id)
+                .populate([
+                    { path: 'owner', model: UserModel },
+                    { path: 'helpers', model: UserModel },
+                ])
+                .cacheQuery();
+
+        it('gives concurrent callers documents populated with an explicit model on paths without a ref', async () => {
+            const { helper, doc } = await createNoRefDoc();
+
+            const reads = await Promise.all([1, 2, 3].map(() => readNoRefDoc(doc._id)));
+
+            for (const result of reads) {
+                expect(result.owner.name).toBe('Owner');
+                expect(result.helpers[0].name).toBe('Helper');
+                expect(result.toObject({ depopulate: true }).helpers).toEqual([helper._id]);
+            }
+        });
+
+        // The cached JSON doesn't say which model was used, so a Redis hit returns the ids.
+        (strategy === 'REDIS' ? it.failing : it)('keeps documents populated with an explicit model on paths without a ref on a cache hit', async () => {
+            const { helper, doc } = await createNoRefDoc();
+
+            await readNoRefDoc(doc._id);
+            const hit = await readNoRefDoc(doc._id);
+
+            expect(hit.owner.name).toBe('Owner');
+            expect(hit.helpers[0].name).toBe('Helper');
+            expect(hit.toObject({ depopulate: true }).helpers).toEqual([helper._id]);
         });
 
         it('keeps the projection of a select()-ed cached document, so save() writes only the real change', async () => {

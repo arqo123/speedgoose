@@ -1,7 +1,7 @@
 import { Aggregate, Mongoose } from 'mongoose';
 import { AggregationResult, CachedResult, SpeedGooseCacheOperationContext, SpeedGooseCacheOperationParams } from './types/types';
 import { getResultsFromCache, isCached, refreshTTLTimeIfNeeded, setKeyInResultsCaches } from './utils/cacheClientUtils';
-import { isolateCachedValue } from './utils/cloneUtils';
+import { restoreCachedValue, snapshotCachedValue } from './utils/cloneUtils';
 import { isCachingEnabled } from './utils/commonUtils';
 import { prepareAggregateOperationParams } from './utils/queryUtils';
 import { singleflight } from './utils/singleflightUtils';
@@ -51,8 +51,8 @@ const execAggregationWithCache = async <R extends unknown[] = unknown[]>(aggrega
         if (leader.result !== undefined) {
             await setKeyInResultsCaches(context, leader.result as CachedResult, aggregation._model);
         }
-        return closeFlight() > 0 ? isolateCachedValue(leader.result) : undefined;
+        return closeFlight() > 0 ? snapshotCachedValue(leader.result) : undefined;
     });
 
-    return leader.active ? leader.result : isolateCachedValue(template);
+    return leader.active ? leader.result : restoreCachedValue(template);
 };
