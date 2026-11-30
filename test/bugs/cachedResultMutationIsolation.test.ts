@@ -90,6 +90,9 @@ AnimalSchema.plugin(SpeedGooseCacheAutoCleaner);
 const AnimalModel = (mongoose.models.MutationIsolationAnimal as mongoose.Model<any>) || mongoose.model('MutationIsolationAnimal', AnimalSchema);
 const DogModel = (AnimalModel.discriminators?.MutationIsolationDog as mongoose.Model<any>) || AnimalModel.discriminator('MutationIsolationDog', new Schema({ bark: String }));
 
+// The same ids as User, in another collection: populate({ path: 'owner', model: ArchivedUserModel }) overrides the ref.
+const ArchivedUserModel = (mongoose.models.MutationIsolationArchivedUser as mongoose.Model<any>) || mongoose.model('MutationIsolationArchivedUser', new Schema({ name: String }));
+
 // Ids without a `ref` in the schema, populated with an explicit model: populate({ path, model }).
 const NoRefSchema = new Schema({ title: String, owner: Schema.Types.ObjectId, helpers: [Schema.Types.ObjectId] });
 NoRefSchema.plugin(SpeedGooseCacheAutoCleaner);
@@ -136,6 +139,7 @@ const resetData = async (): Promise<void> => {
         MemberOwnerModel.deleteMany({}),
         ProjectModel.deleteMany({}),
         NoRefModel.deleteMany({}),
+        ArchivedUserModel.deleteMany({}),
     ]);
 };
 
@@ -463,8 +467,7 @@ describe('BUG: cached results are shared with (and mutated by) callers', () => {
             }
         });
 
-        // The cached JSON doesn't say which model was used, so a Redis hit returns the ids.
-        (strategy === 'REDIS' ? it.failing : it)('keeps documents populated with an explicit model on paths without a ref on a cache hit', async () => {
+        it('keeps documents populated with an explicit model on paths without a ref on a cache hit', async () => {
             const { helper, doc } = await createNoRefDoc();
 
             await readNoRefDoc(doc._id);
@@ -473,6 +476,48 @@ describe('BUG: cached results are shared with (and mutated by) callers', () => {
             expect(hit.owner.name).toBe('Owner');
             expect(hit.helpers[0].name).toBe('Helper');
             expect(hit.toObject({ depopulate: true }).helpers).toEqual([helper._id]);
+        });
+
+        it('uses the model given to populate() over the schema ref on a cache hit', async () => {
+            const archived = await ArchivedUserModel.create({ name: 'Archived' });
+            const doc = await IsolationModel.create({ title: 'T', owner: archived._id, secret: 'TopSecret' });
+            const read = (): Promise<any> => IsolationModel.findById(doc._id).populate({ path: 'owner', model: ArchivedUserModel }).cacheQuery();
+
+            await read();
+            const hit = await read();
+
+            expect(hit.owner).toBeInstanceOf(ArchivedUserModel);
+            expect(hit.owner.name).toBe('Archived');
+        });
+
+        it('refuses to save a whole populated array that populate({ match }) only partly loaded, like a database read', async () => {
+            const [shown, hidden] = await UserModel.create([{ name: 'Shown' }, { name: 'Hidden' }]);
+            const child = await UserModel.create({ name: 'Child', parents: [shown._id, hidden._id] });
+            const read = (): Promise<any> =>
+                UserModel.findById(child._id)
+                    .populate({ path: 'parents', match: { name: 'Shown' } })
+                    .cacheQuery();
+
+            await read();
+            const hit = await read();
+            expect(hit.parents.map((parent: any) => parent.name)).toEqual(['Shown']);
+            hit.parents.sort((a: any, b: any) => a.name.localeCompare(b.name));
+
+            await expect(hit.save()).rejects.toThrow(mongoose.Error.DivergentArrayError);
+            expect((await readRawUser(child._id))?.parents).toEqual([shown._id, hidden._id]);
+        });
+
+        it('applies no defaults on a cache hit of a query run with defaults: false', async () => {
+            const { insertedId } = await IsolationModel.collection.insertOne({ title: 'T', secret: 'TopSecret' });
+            const read = (): Promise<any> => IsolationModel.findById(insertedId).setOptions({ defaults: false }).cacheQuery();
+
+            await read();
+            const hit = await read();
+            expect(hit.score).toBeUndefined();
+
+            hit.title = 'Changed';
+            await hit.save();
+            expect(await readRawIsolation(insertedId)).toEqual({ _id: insertedId, title: 'Changed', secret: 'TopSecret' });
         });
 
         it('keeps the projection of a select()-ed cached document, so save() writes only the real change', async () => {
@@ -585,14 +630,16 @@ describe('BUG: cached results are shared with (and mutated by) callers', () => {
         });
 
         // Known limitation: Redis stores plain JSON, which doesn't include populated virtuals.
-        (strategy === 'REDIS' ? it.failing : it)('keeps a populated virtual on a cache hit', async () => {
+        it('keeps a populated virtual on an in-memory cache hit (Redis does not store populated virtuals)', async () => {
             const { doc } = await createIsolationDoc();
             const read = (): Promise<any> => IsolationModel.findById(doc._id).populate('ownerDoc').cacheQuery();
 
             await read();
             const hit = await read();
 
-            expect(hit.ownerDoc?.name).toBe('Owner');
+            expect(hit.title).toBe('Title');
+            if (strategy === 'REDIS') expect(hit.ownerDoc).toBeUndefined();
+            else expect(hit.ownerDoc?.name).toBe('Owner');
         });
     });
 

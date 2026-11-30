@@ -301,6 +301,18 @@ describe('copying mongoose documents through the cache', () => {
         expect(restoreCachedValue<any>(stored).populated('ownerDoc')).toEqual(owner._id);
     });
 
+    test('copes with a cycle in Mixed data, also when the document has populated paths', () => {
+        for (const { source } of [createSourceDocument(), createPopulatedSourceDocument()]) {
+            // A post('find') hook could do this: toObject() keeps the cycle as a cycle.
+            source.meta.self = source.meta;
+            const copy = throughCache(source);
+
+            expect(copy.meta).not.toBe(source.meta);
+            expect(copy.meta.self).toBe(copy.meta);
+            expect(copy.meta.nested).toEqual({ b: 1 });
+        }
+    });
+
     test('keeps fields outside the schema when the schema allows them but its toObject() options leave them out', () => {
         const LooseModel = mongoose.models.CloneUtilsLoose || mongoose.model('CloneUtilsLoose', new Schema({ title: String }, { strict: false, toObject: { schemaFieldsOnly: true } }));
         const source = LooseModel.hydrate({ _id: new Types.ObjectId(), title: 'T', extra: 'kept' });
@@ -417,11 +429,14 @@ describe('snapshotCachedValue and restoreCachedValue', () => {
     });
 
     test('still build documents from a snapshot stored before shareCachedInstances was turned on', () => {
+        expect(getConfig().shareCachedInstances).toBe(false);
         const { source } = createSourceDocument();
         const stored = snapshotCachedValue(source);
+        expect(stored).not.toBe(source);
         Container.set(GlobalDiContainerRegistryNames.CONFIG_GLOBAL_ACCESS, { ...getConfig(), shareCachedInstances: true });
 
         const copy = restoreCachedValue<any>(stored);
+        expect(copy).not.toBe(source);
         expect(copy).toBeInstanceOf(CloneDocModel);
         expect(copy.title).toBe('Title');
     });

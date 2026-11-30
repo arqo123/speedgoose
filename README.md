@@ -173,7 +173,7 @@ again.name; // the stored name, not 'Not saved'
 
 If your code never modifies cached results, you can set `shareCachedInstances: true` to skip the copying. Every caller then gets the same object, so a change made by one caller shows up in all later reads.
 
-`shareCachedInstances` only speeds up the in-memory strategy. With Redis there is no way to skip this: every cache hit of a non-lean query builds new Mongoose documents from the cached JSON. (Earlier versions kept the documents built on the first hit and handed them out again.) Building them adds roughly 5 to 10 µs per document to every hit, on top of the Redis round trip; for a `find()` of 20 documents that's about 0.2 ms (measured in plain Node, outside Jest). On a hot path that only reads the data, use `.lean()`, which skips building documents.
+With Redis, `shareCachedInstances` only affects callers that wait for the same query on a cache miss: they then all get the object the first caller got. Every cache hit of a non-lean query still builds new Mongoose documents from the cached JSON, and nothing turns that off. (Earlier versions kept the documents built on the first hit and handed them out again.) Building them adds roughly 5 to 10 µs per document to every hit, on top of the Redis round trip; for a `find()` of 20 documents that's about 0.2 ms (measured in plain Node, outside Jest). On a hot path that only reads the data, use `.lean()`, which skips building documents.
 
 > Notes:
 > - A copy doesn't carry over `$locals` or the session of the request that filled the cache.

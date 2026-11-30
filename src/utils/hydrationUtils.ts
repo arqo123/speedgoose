@@ -1,19 +1,26 @@
 import mpath from 'mpath';
 import { Model, Query, Schema, SchemaType } from 'mongoose';
 import { CachedDocument, SpeedGooseCacheOperationContext, SpeedGoosePopulateOptions } from '../types/types';
+import { copyPopulateOptions } from './cloneUtils';
 import { createDocument, DocumentConstructor, getMongooseModelByName, isMongooseDocument, markAsPopulatedDocument, PopulatedPath } from './mongooseUtils';
 import { ensurePopulatePathsInProjection } from './queryUtils';
 
 type Projection = Record<string, unknown>;
 type ProjectionFor = (model: Model<unknown>) => Projection | undefined;
-// For a populated path: the projection to build its documents with, and the same lookup for the paths inside them.
-type ChildProjectionFor = (path: string, model: Model<unknown>) => { projection: Projection | undefined; nested: ChildProjectionFor };
 type RefOptions = { ref?: unknown; refPath?: unknown };
-type PopulateOption = { path?: string; select?: unknown; populate?: unknown };
-// Populate options by path, with the options of nested populates under each path.
-type PopulateTree = Map<string, { select?: unknown; children: PopulateTree }>;
+type PopulateOption = { path?: string; select?: unknown; model?: unknown; populate?: unknown };
+// Populate options by path, with the options of nested populates under each path. `populatedOptions` is the copy
+// registered on the documents built from one cache read, shared by all of them as populate() shares its options.
+type PopulateTree = Map<string, { option: PopulateOption; populatedOptions?: Record<string | symbol, unknown>; children: PopulateTree }>;
+// The populates at one level of documents: the populate() options by path, the paths that can hold populated documents,
+// and for documents populated at a path, the projection to build them with and the same lookup for the paths inside.
+type PopulateLevel = {
+    tree: PopulateTree;
+    pathsFor: (schema: Schema) => RefPath[];
+    childrenFor: (path: string, model: Model<unknown>) => { projection: Projection | undefined; nested: PopulateLevel };
+};
 type PlainRecord = Record<string, unknown>;
-type RefPath = { path: string; schemaType: SchemaType };
+type RefPath = { path: string; schemaType?: SchemaType };
 type QueryInternals = Query<unknown, unknown> & {
     model: Model<unknown>;
     _applyPaths?: () => void;
@@ -119,17 +126,19 @@ const getPopulatedIds = (value: unknown): unknown => (Array.isArray(value) ? val
 
 /**
  * Builds a document from a cached plain record (see createDocument) with the right (discriminator) class and the
- * projection of the query. Populated children, at any depth, are built first and registered as populated.
- * Note: it changes `record` in place, which is fine because the record was just read from the cache.
+ * projection of the query. Populated children, at any depth, are built first and registered as populated, with the
+ * populate options of the query. Note: it changes `record` in place, which is fine because the record was just read
+ * from the cache.
  */
-const buildDocument = (model: Model<unknown>, record: PlainRecord, projection: Projection | undefined, childProjectionFor: ChildProjectionFor): CachedDocument<unknown> => {
+const buildDocument = (model: Model<unknown>, record: PlainRecord, projection: Projection | undefined, populates: PopulateLevel, defaults?: boolean): CachedDocument<unknown> => {
     const DocumentModel = resolveDiscriminatorModel(model, record);
     const populatedPaths: PopulatedPath[] = [];
 
-    for (const { path, schemaType } of getRefPaths(DocumentModel.schema)) {
+    for (const { path, schemaType } of populates.pathsFor(DocumentModel.schema)) {
         const value = mpath.get(path, record);
         if (!containsPopulatedRecord(value)) continue;
 
+        const populate = populates.tree.get(path);
         let allResolved = true;
         // Walks the populated value and its model name(s) side by side, as both can be nested arrays.
         const buildChildren = (item: unknown, modelName: unknown): unknown => {
@@ -142,17 +151,20 @@ const buildDocument = (model: Model<unknown>, record: PlainRecord, projection: P
                 allResolved = false;
                 return item._id;
             }
-            const { projection: childProjection, nested } = childProjectionFor(path, refModel);
+            const { projection: childProjection, nested } = populates.childrenFor(path, refModel);
             const child = buildDocument(refModel, item, childProjection, nested);
             markAsPopulatedDocument(child);
             return child;
         };
-        const children = buildChildren(value, getRefModelNames(schemaType, path, record));
+        // As in mongoose, a model given to populate() wins over the schema's ref and refPath.
+        const children = buildChildren(value, populate?.option.model ?? (schemaType ? getRefModelNames(schemaType, path, record) : undefined));
         mpath.set(path, children, record);
-        if (allResolved) populatedPaths.push({ path, value: getPopulatedIds(children) });
+        // With the query's options, `match` or `limit` make save() refuse to overwrite an array that was only partly
+        // loaded, as on a document fresh from populate().
+        if (allResolved) populatedPaths.push({ path, value: getPopulatedIds(children), options: populate?.populatedOptions });
     }
 
-    return createDocument(DocumentModel as unknown as DocumentConstructor, record, projection, populatedPaths) as unknown as CachedDocument<unknown>;
+    return createDocument(DocumentModel as unknown as DocumentConstructor, record, { selected: projection, populated: populatedPaths, defaults }) as unknown as CachedDocument<unknown>;
 };
 
 /**
@@ -199,7 +211,9 @@ const buildPopulateTree = (options: PopulateOption[]): PopulateTree => {
     const tree: PopulateTree = new Map();
     for (const option of options) {
         if (!option?.path) continue;
-        for (const path of option.path.split(/\s+/).filter(Boolean)) tree.set(path, { select: option.select, children: buildPopulateTree(toPopulateOptions(option.populate)) });
+        for (const path of option.path.split(/\s+/).filter(Boolean)) {
+            tree.set(path, { option, populatedOptions: copyPopulateOptions(option as Record<string, unknown>), children: buildPopulateTree(toPopulateOptions(option.populate)) });
+        }
     }
     return tree;
 };
@@ -224,19 +238,32 @@ const getPopulatedProjection = (model: Model<unknown>, select: unknown): Project
 };
 
 /**
- * Projections for populated documents, so a populated document rebuilt from the cache doesn't get default values
- * for fields its populate didn't load. Works at every depth of nested populates.
+ * The populates at one level of documents. The projection it gives for populated documents keeps a populated document
+ * rebuilt from the cache from getting default values for fields its populate didn't load. Works at every depth.
  */
-const createChildProjectionResolver = (tree: PopulateTree): ChildProjectionFor => {
-    const resolved = new Map<string, ReturnType<ChildProjectionFor>>();
+const createPopulateLevel = (tree: PopulateTree): PopulateLevel => {
+    const children = new Map<string, ReturnType<PopulateLevel['childrenFor']>>();
+    const paths = new Map<Schema, RefPath[]>();
 
-    return (path, model) => {
-        const key = `${path}|${model.modelName}`;
-        if (!resolved.has(key)) {
-            const options = tree.get(path);
-            resolved.set(key, { projection: getPopulatedProjection(model, options?.select), nested: createChildProjectionResolver(options?.children ?? new Map()) });
-        }
-        return resolved.get(key);
+    return {
+        tree,
+        // The refs in the schema, plus the paths populate() was given a model for, which need no ref in the schema.
+        pathsFor: schema => {
+            if (!paths.has(schema)) {
+                const refPaths = getRefPaths(schema);
+                const withModel = [...tree].filter(([path, { option }]) => option.model != null && !refPaths.some(refPath => refPath.path === path)).map(([path]) => ({ path }));
+                paths.set(schema, withModel.length > 0 ? [...refPaths, ...withModel] : refPaths);
+            }
+            return paths.get(schema);
+        },
+        childrenFor: (path, model) => {
+            const key = `${path}|${model.modelName}`;
+            if (!children.has(key)) {
+                const node = tree.get(path);
+                children.set(key, { projection: getPopulatedProjection(model, node?.option.select), nested: createPopulateLevel(node?.children ?? new Map()) });
+            }
+            return children.get(key);
+        },
     };
 };
 
@@ -246,12 +273,14 @@ const createChildProjectionResolver = (tree: PopulateTree): ChildProjectionFor =
  */
 export const hydrateResults = async <T>(query: Query<T, T>, _context: SpeedGooseCacheOperationContext, result: CachedDocument<T> | CachedDocument<T>[]): Promise<CachedDocument<T> | CachedDocument<T>[]> => {
     const projectionFor = createProjectionResolver(query as Query<unknown, unknown>);
-    const childProjectionFor = createChildProjectionResolver(getPopulateTree(query as Query<unknown, unknown>));
+    const populates = createPopulateLevel(getPopulateTree(query as Query<unknown, unknown>));
+    // Populated documents come from queries of their own, so only the top-level documents follow this option.
+    const { defaults } = query.mongooseOptions() as { defaults?: boolean };
     const hydrate = (record: CachedDocument<T>): CachedDocument<T> => {
         if (!record || isMongooseDocument(record)) return record;
         const plainRecord = record as unknown as PlainRecord;
         const model = resolveDiscriminatorModel(query.model as Model<unknown>, plainRecord);
-        return buildDocument(model, plainRecord, projectionFor(model), childProjectionFor) as CachedDocument<T>;
+        return buildDocument(model, plainRecord, projectionFor(model), populates, defaults) as CachedDocument<T>;
     };
 
     return Array.isArray(result) ? result.map(hydrate) : hydrate(result);

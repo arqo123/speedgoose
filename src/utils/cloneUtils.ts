@@ -5,7 +5,7 @@ import { createDocument, DocumentConstructor, isMongooseDocument, markAsPopulate
 type PopulateOptions = Record<string | symbol, unknown>;
 
 type DocumentInternals = Document & {
-    $__: { selected?: Record<string, unknown>; populated?: Record<string, { value: unknown; options?: PopulateOptions }>; wasPopulated?: PopulateOptions };
+    $__: { selected?: Record<string, unknown>; populated?: Record<string, { value: unknown; options?: PopulateOptions }>; wasPopulated?: PopulateOptions; defaults?: boolean };
     $$populatedVirtuals?: Record<string, unknown>;
     $isSubdocument?: boolean;
     _doc: Record<string, unknown>;
@@ -63,6 +63,8 @@ class DocumentSnapshot {
     populatedVirtuals?: Record<string, unknown>;
     // Set when the document was loaded by populate() (see markAsPopulatedDocument).
     populatedMark?: PopulateOptions;
+    // False when the query ran with `defaults: false`.
+    defaults?: false;
 
     constructor(
         readonly DocumentClass: DocumentConstructor,
@@ -97,7 +99,8 @@ const copyArrayBufferView = (value: ArrayBufferView): ArrayBufferView => {
     return new TypedArrayClass(value);
 };
 
-const copyPopulateOptions = (options?: PopulateOptions): PopulateOptions | undefined => {
+/** A copy of mongoose's populate options for one path, without the documents mongoose keeps in them during populate. */
+export const copyPopulateOptions = (options?: PopulateOptions): PopulateOptions | undefined => {
     if (!options) return options;
 
     // Spread keeps symbol keys, which mongoose uses to remember the populated model.
@@ -125,13 +128,15 @@ const copyPlainObject = (value: Record<string, unknown>, prototype: object | nul
  * toObject() copies plain objects, arrays and Dates, but returns other values (such as a BSON Binary inside a Mixed
  * field) as they are. This replaces those values in `data` with copies, so `data` shares nothing with the document.
  */
-const detachSharedLeaves = (data: unknown, context: CopyContext): void => {
-    if (data === null || typeof data !== 'object') return;
+const detachSharedLeaves = (data: unknown, context: CopyContext, walked = new WeakSet<object>()): void => {
+    // toObject() keeps a cycle in Mixed data as a cycle, so each container is walked once.
+    if (data === null || typeof data !== 'object' || walked.has(data)) return;
+    walked.add(data);
     const container = data as Record<string, unknown>;
     for (const key of getOwnKeys(container)) {
         const item = container[key];
         if (item === null || typeof item !== 'object' || item instanceof DateClass) continue;
-        if (isArray(item) || isPlainObject(item)) detachSharedLeaves(item, context);
+        if (isArray(item) || isPlainObject(item)) detachSharedLeaves(item, context, walked);
         else setOwnValue(container, key, copyValue(item, context));
     }
 };
@@ -141,31 +146,37 @@ const detachSharedLeaves = (data: unknown, context: CopyContext): void => {
  * replaces that plain data with snapshots of the populated documents, made from the same plain data, so that a read
  * can build real populated documents again.
  */
-const snapshotPopulatedDocuments = (source: unknown, data: unknown, context: CopyContext): unknown => {
+const snapshotPopulatedDocuments = (source: unknown, data: unknown, context: CopyContext, walked: WeakSet<object>): unknown => {
     if (source === null || typeof source !== 'object' || data === null || typeof data !== 'object') return data;
 
     if (isMongooseDocument(source)) {
         const document = source as DocumentInternals;
         if (!document.$isSubdocument) return snapshotDocument(document, context, data as Record<string, unknown>);
-        snapshotPopulatedDocumentsInObject(document._doc, data as Record<string, unknown>, context);
-    } else if (isArray(source)) {
+        snapshotPopulatedDocumentsInObject(document._doc, data as Record<string, unknown>, context, walked);
+        return data;
+    }
+
+    // A cycle in Mixed data would otherwise be followed forever.
+    if (walked.has(source)) return data;
+    walked.add(source);
+    if (isArray(source)) {
         const items = data as unknown[];
         source.forEach((item, index) => {
-            items[index] = snapshotPopulatedDocuments(item, items[index], context);
+            items[index] = snapshotPopulatedDocuments(item, items[index], context, walked);
         });
     } else if (source instanceof MapClass) {
         const entries = data as Record<string, unknown>;
-        for (const [key, value] of source) setOwnValue(entries, key, snapshotPopulatedDocuments(value, entries[key], context));
+        for (const [key, value] of source) setOwnValue(entries, key, snapshotPopulatedDocuments(value, entries[key], context, walked));
     } else if (isPlainObject(source)) {
-        snapshotPopulatedDocumentsInObject(source as Record<string, unknown>, data as Record<string, unknown>, context);
+        snapshotPopulatedDocumentsInObject(source as Record<string, unknown>, data as Record<string, unknown>, context, walked);
     }
 
     return data;
 };
 
-const snapshotPopulatedDocumentsInObject = (source: Record<string, unknown>, data: Record<string, unknown>, context: CopyContext): void => {
+const snapshotPopulatedDocumentsInObject = (source: Record<string, unknown>, data: Record<string, unknown>, context: CopyContext, walked = new WeakSet<object>()): void => {
     for (const key of getOwnKeys(source)) {
-        if (key in data) setOwnValue(data, key, snapshotPopulatedDocuments(source[key], data[key], context));
+        if (key in data) setOwnValue(data, key, snapshotPopulatedDocuments(source[key], data[key], context, walked));
     }
 };
 
@@ -192,6 +203,7 @@ const snapshotDocument = (source: DocumentInternals, context: CopyContext, data?
     snapshot.data = data;
     if (source.$$populatedVirtuals) snapshot.populatedVirtuals = copyValue(source.$$populatedVirtuals, context);
     if (source.$__.wasPopulated) snapshot.populatedMark = { ...source.$__.wasPopulated };
+    if (source.$__.defaults === false) snapshot.defaults = false;
 
     return snapshot;
 };
@@ -204,7 +216,7 @@ const restoreDocument = (snapshot: DocumentSnapshot, context: CopyContext): Docu
     // Copying the data also builds the populated documents inside it from their snapshots.
     const data = copyPlainObject(snapshot.data, objectPrototype, context);
     const populated = snapshot.populated.map(({ path, value, options }) => ({ path, value: copyValue(value, context), options: copyPopulateOptions(options) }));
-    const document = createDocument(snapshot.DocumentClass, data, snapshot.selected, populated) as DocumentInternals;
+    const document = createDocument(snapshot.DocumentClass, data, { selected: snapshot.selected, populated, defaults: snapshot.defaults }) as DocumentInternals;
     // Registered before the populated virtuals are copied, in case one of them points back to this document.
     context.copies.set(snapshot, document);
     if (snapshot.populatedVirtuals) document.$$populatedVirtuals = copyValue(snapshot.populatedVirtuals, context);

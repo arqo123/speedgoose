@@ -52,7 +52,13 @@ type PopulateOptions = Record<string | symbol, unknown>;
 export type PopulatedPath = { path: string; value: unknown; options?: PopulateOptions };
 
 /** The constructor of a model or a discriminator, called the way mongoose calls it for query results. */
-export type DocumentConstructor = new (obj: undefined, fields: unknown, options: { skipId: boolean; isNew: boolean; willInit: boolean }) => Document;
+export type DocumentConstructor = new (obj: undefined, fields: unknown, options: { skipId: boolean; isNew: boolean; willInit: boolean; defaults?: boolean }) => Document;
+
+/**
+ * What createDocument() needs besides the data: the fields the query selected, the populated paths, and `defaults:
+ * false` when the query was run with that option.
+ */
+export type DocumentShape = { selected?: unknown; populated?: PopulatedPath[]; defaults?: boolean };
 
 type DocumentWithPopulated = Document & { populated(path: string, value: unknown, options?: PopulateOptions): unknown };
 type DocumentWithPopulatedMark = { _id?: unknown; $__: { wasPopulated?: unknown } };
@@ -82,8 +88,11 @@ export const markAsPopulatedDocument = (document: object, mark?: unknown): void 
  * mark those documents with markAsPopulatedDocument() first: init() marks single documents itself, but not the ones
  * in arrays.
  */
-export const createDocument = (DocumentClass: DocumentConstructor, data: Record<string, unknown>, selected: unknown, populated: PopulatedPath[] = []): Document => {
-    const document = new DocumentClass(undefined, selected, { skipId: true, isNew: false, willInit: true }) as DocumentWithPopulated;
+export const createDocument = (DocumentClass: DocumentConstructor, data: Record<string, unknown>, { selected, populated = [], defaults }: DocumentShape = {}): Document => {
+    // A query run with `defaults: false` builds its documents without defaults (mongoose's createModel passes the option
+    // on), so a document rebuilt from its result must skip them too.
+    const constructorOptions = defaults === false ? { skipId: true, isNew: false, willInit: true, defaults } : { skipId: true, isNew: false, willInit: true };
+    const document = new DocumentClass(undefined, selected, constructorOptions) as DocumentWithPopulated;
     // Without options, save() throws after a populated array is changed (mongoose reads options.match).
     for (const { path, value, options } of populated) document.populated(path, value, options ?? {});
     document.init(data);
