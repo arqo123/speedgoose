@@ -1,3 +1,10 @@
+# [2.6.0](https://github.com/arqo123/speedgoose/compare/v2.5.13...v2.6.0) (2026-12-02)
+
+
+### Features
+
+* **cache:** return a separate copy from every cached read ([#188](https://github.com/arqo123/speedgoose/issues/188)) ([3d54d90](https://github.com/arqo123/speedgoose/commit/3d54d90cf6efb922686f8ce1301aaaa312829b60))
+
 ## [2.5.13](https://github.com/arqo123/speedgoose/compare/v2.5.12...v2.5.13) (2026-10-24)
 
 
