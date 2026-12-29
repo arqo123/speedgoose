@@ -1,3 +1,10 @@
+## [2.6.1](https://github.com/arqo123/speedgoose/compare/v2.6.0...v2.6.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** bump mongoose to 9.13 and resolve Dependabot alerts ([#189](https://github.com/arqo123/speedgoose/issues/189)) ([8a0fd22](https://github.com/arqo123/speedgoose/commit/8a0fd22e0e39e6032fe8743ff3eaa0ac5842d55a))
+
 # [2.6.0](https://github.com/arqo123/speedgoose/compare/v2.5.13...v2.6.0) (2026-12-02)
 
 
